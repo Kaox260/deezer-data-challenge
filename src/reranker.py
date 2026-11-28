@@ -136,16 +136,48 @@ def train_ranker(
     feature_cols: list[str],
     params: dict | None = None,
     num_boost_round: int = 200,
+    valid_table: pd.DataFrame | None = None,
+    valid_groups: np.ndarray | None = None,
+    early_stopping_rounds: int | None = None,
 ):
     """LambdaMART ranker (Ke et al., LightGBM) optimizing NDCG directly --
     the same metric src/eval.py scores the competition on, unlike ALS/BPR's
     own training objectives which only approximate ranking quality as a
-    side effect."""
+    side effect.
+
+    table/groups MUST be a different set of ScenarioCases than whatever is
+    used afterwards to report the reranked score (see notebooks/
+    pipeline_kaggle.ipynb's train/holdout split) -- evaluating on the same
+    cases the ranker trained on overstates quality more the harder it's
+    trained (num_boost_round, more rounds = more memorization of those exact
+    cases), not genuine held-out generalization.
+
+    valid_table/valid_groups (optional, same shape contract as table/groups
+    but built from a THIRD set of cases, or at minimum the holdout set) let
+    LightGBM's own early stopping pick num_boost_round instead of a fixed
+    guess -- raising num_boost_round then costs more compute, never more
+    overfitting, since training stops as soon as the validation NDCG stops
+    improving."""
     import lightgbm as lgb
 
     dataset = lgb.Dataset(table[feature_cols], label=table["label"].to_numpy(), group=groups)
     merged_params = {**DEFAULT_LGB_PARAMS, **(params or {})}
-    return lgb.train(merged_params, dataset, num_boost_round=num_boost_round)
+
+    callbacks = []
+    valid_sets = None
+    if valid_table is not None and valid_groups is not None:
+        valid_set = lgb.Dataset(
+            valid_table[feature_cols], label=valid_table["label"].to_numpy(),
+            group=valid_groups, reference=dataset,
+        )
+        valid_sets = [valid_set]
+        if early_stopping_rounds:
+            callbacks.append(lgb.early_stopping(early_stopping_rounds, verbose=False))
+
+    return lgb.train(
+        merged_params, dataset, num_boost_round=num_boost_round,
+        valid_sets=valid_sets, callbacks=callbacks or None,
+    )
 
 
 def rerank_playlist(
