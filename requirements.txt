@@ -8,5 +8,4 @@ joblib
 implicit
 faiss-cpu
 scipy
-kaggle
 lightgbm

@@ -31,7 +31,6 @@ from src.scenarios import infer_scenario, TITLE_BEARING_SCENARIOS, SCENARIOS
 from src.ensemble import build_predictions
 from src.judge_classifier import build_feature_row, load_model, predict_proba_a
 from src.judge_ollama import judge, NEUTRAL_SCORE
-from src.spotify_enrich import build_track_enrichment
 from src.submit import validate_predictions, write_submission
 
 
@@ -65,13 +64,6 @@ def main() -> None:
         help="Path to a trained judge classifier (src/judge_classifier.py). "
         "If missing, falls back to the Ollama judge + per-scenario default winner only.",
     )
-    parser.add_argument(
-        "--spotify-top-n",
-        type=int,
-        default=10_000,
-        help="Must match the --spotify-top-n used when the classifier was trained, "
-        "else the Spotify enrichment join won't match the training features.",
-    )
     args = parser.parse_args()
 
     outputs_dir = Path(args.outputs_dir)
@@ -103,13 +95,10 @@ def main() -> None:
         return out
 
     classifier_pipeline = None
-    enrichment = None
     classifier_path = Path(args.classifier_model)
     if classifier_path.exists():
         print(f"Loading judge classifier from {classifier_path} ...")
         classifier_pipeline = load_model(str(classifier_path))
-        print(f"Building Spotify enrichment table (top {args.spotify_top_n} tracks) ...")
-        enrichment = build_track_enrichment(args.data_dir, top_n=args.spotify_top_n)
     else:
         print(f"No judge classifier found at {classifier_path} -- "
               "falling back to Ollama judge + per-scenario default winner only.")
@@ -149,7 +138,7 @@ def main() -> None:
             feature_row = build_feature_row(
                 scenario, title, seed_tracks,
                 preds_a[playlist_id], preds_b[playlist_id],
-                enrichment, ollama_a, ollama_b,
+                ollama_a, ollama_b,
             )
             classifier_proba_by_playlist[playlist_id] = predict_proba_a(classifier_pipeline, feature_row)
 

@@ -4,10 +4,10 @@ Three signals, tried in order of how much per-playlist evidence they carry:
 
 1. Judge v2 (src/judge_classifier.py): a scikit-learn classifier trained on
    the REAL per-playlist winner measured by the local validation harness
-   (src/scenarios.py + src/eval.py), using Spotify genre/popularity/mood
-   features (src/spotify_enrich.py) and the Ollama judge score as features.
-   Used whenever a prediction is confident enough (margin away from a 50/50
-   toss-up) -- it's the only signal that looks at the actual playlist.
+   (src/scenarios.py + src/eval.py), using scenario/seed-count features and
+   the Ollama judge score as features. Used whenever a prediction is
+   confident enough (margin away from a 50/50 toss-up) -- it's the only
+   signal that looks at the actual playlist.
 2. Judge v1: an Ollama fit-score (src/judge_ollama.py), title-bearing
    scenarios only, overrides when the two candidate lists clearly differ in
    thematic fit to the playlist title. Margin avoids flipping on noise.

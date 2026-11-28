@@ -6,12 +6,11 @@ Training labels are the REAL winner measured by the local validation harness
 (src/scenarios.py builds the scenario-masked cases, src/eval.py scores each
 model's actual recommend() output against the real held-out truth with
 NDCG@50/Recall@50/harmonic score) -- one label per playlist case, not a
-per-scenario average. Features mix:
-  - the case itself (scenario, seed count, title length)
-  - Spotify genre/popularity/mood-proxy stats of the seed tracks and of each
-    model's candidate list (src/spotify_enrich.py)
-  - the Ollama judge's thematic-fit score for each model (src/judge_ollama.py,
-    qwen2.5-coder:3b), for title-bearing scenarios
+per-scenario average. Features: the case itself (scenario, seed count, title
+length) and the Ollama judge's thematic-fit score for each model
+(src/judge_ollama.py, qwen2.5-coder:3b), for title-bearing scenarios. Only
+the challenge's own data (playlists_train, tracks_metadata, embeddings-audio)
+feeds this -- no external dataset.
 
 Usage (fits Model A/B locally -- see notebooks/ for the full-scale Kaggle/
 Colab versions; --max-playlists/--audio-glob let you cap this to a size that
@@ -51,22 +50,11 @@ from src.eval import score_playlist
 from src.judge_ollama import DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL
 from src.judge_ollama import NEUTRAL_SCORE, score_fit
 from src.scenarios import SCENARIOS, TITLE_BEARING_SCENARIOS, build_validation_set
-from src.spotify_enrich import NUMERIC_FEATURE_COLS as SPOTIFY_NUMERIC_COLS
-from src.spotify_enrich import aggregate_track_features, build_track_enrichment
 
 K = 50
-CANDIDATE_PREFIXES = ("seed", "a", "b")
 
-NUMERIC_FEATURE_COLUMNS = (
-    ["n_seed", "title_len"]
-    + [f"{p}_{col}_mean" for p in CANDIDATE_PREFIXES for col in SPOTIFY_NUMERIC_COLS]
-    + [f"{p}_match_rate" for p in CANDIDATE_PREFIXES]
-    + [f"{p}_top_genre_share" for p in CANDIDATE_PREFIXES]
-    + ["ollama_score_a", "ollama_score_b", "ollama_score_diff"]
-)
-CATEGORICAL_FEATURE_COLUMNS = ["scenario", "has_title"] + [
-    f"{p}_dominant_genre" for p in CANDIDATE_PREFIXES
-]
+NUMERIC_FEATURE_COLUMNS = ["n_seed", "title_len", "ollama_score_a", "ollama_score_b", "ollama_score_diff"]
+CATEGORICAL_FEATURE_COLUMNS = ["scenario", "has_title"]
 ALL_FEATURE_COLUMNS = NUMERIC_FEATURE_COLUMNS + CATEGORICAL_FEATURE_COLUMNS
 
 
@@ -175,7 +163,6 @@ def build_feature_row(
     seed_tracks: list[str],
     preds_a: list[str],
     preds_b: list[str],
-    enrichment: pd.DataFrame,
     ollama_score_a: float = NEUTRAL_SCORE,
     ollama_score_b: float = NEUTRAL_SCORE,
 ) -> dict:
@@ -188,9 +175,6 @@ def build_feature_row(
         "n_seed": len(seed_tracks),
         "title_len": len(title.split()) if title else 0,
     }
-    feats.update(aggregate_track_features(seed_tracks, enrichment, "seed"))
-    feats.update(aggregate_track_features(preds_a, enrichment, "a"))
-    feats.update(aggregate_track_features(preds_b, enrichment, "b"))
     feats["ollama_score_a"] = ollama_score_a
     feats["ollama_score_b"] = ollama_score_b
     feats["ollama_score_diff"] = ollama_score_a - ollama_score_b
@@ -199,7 +183,6 @@ def build_feature_row(
 
 def extract_features(
     records: list[CaseRecord],
-    enrichment: pd.DataFrame,
     tracks_meta: pd.DataFrame,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     use_ollama: bool = True,
@@ -228,7 +211,7 @@ def extract_features(
 
         feats = build_feature_row(
             rec.scenario, rec.title, rec.seed_tracks, rec.preds_a, rec.preds_b,
-            enrichment, ollama_a, ollama_b,
+            ollama_a, ollama_b,
         )
         feats["label"] = rec.label
         feats["playlist_id"] = rec.playlist_id
@@ -317,7 +300,6 @@ def main() -> None:
         "--audio-glob", default=None,
         help="Glob for Model B's audio-embedding parquet parts (full catalog glob if omitted).",
     )
-    parser.add_argument("--spotify-top-n", type=int, default=10_000)
     parser.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODEL)
     parser.add_argument("--no-ollama", action="store_true", help="Skip Ollama scoring (faster, weaker features).")
     parser.add_argument("--seed", type=int, default=0)
@@ -335,17 +317,12 @@ def main() -> None:
     records = build_case_records(model_a, model_b, playlists_tuples, args.n_per_scenario, args.seed)
     print(f"  {len(records)} cases scored in {time.time() - t0:.0f}s")
 
-    t0 = time.time()
-    print(f"Building Spotify enrichment table (top {args.spotify_top_n} tracks) ...")
-    enrichment = build_track_enrichment(args.data_dir, top_n=args.spotify_top_n)
-    print(f"  {len(enrichment)} Deezer tracks enriched in {time.time() - t0:.0f}s")
-
     tracks_meta = tracks_df.set_index(SONG_ID_COL)[[SONG_TITLE_COL, ARTIST_COL]]
 
     t0 = time.time()
     print(f"Extracting features (Ollama model: {args.ollama_model}, enabled={not args.no_ollama}) ...")
     features_df = extract_features(
-        records, enrichment, tracks_meta, ollama_model=args.ollama_model, use_ollama=not args.no_ollama,
+        records, tracks_meta, ollama_model=args.ollama_model, use_ollama=not args.no_ollama,
     )
     print(f"  {len(features_df)} labeled cases in {time.time() - t0:.0f}s")
     print("  label distribution:", dict(Counter(features_df["label"])))
