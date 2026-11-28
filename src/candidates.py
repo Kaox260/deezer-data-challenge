@@ -142,23 +142,31 @@ class _ImplicitMFModel:
     def recommend_scored(
         self, seed_tracks: list[str], title: str | None = None, k: int = 50
     ) -> list[tuple[str, float]]:
-        """Same ranking as recommend(), paired with the model's own relevance
-        score per track -- used as a reranker feature (src/reranker.py) on top
-        of the plain rank. Backfilled (popularity) tracks get a sentinel score
-        below every real score, so the reranker can still tell them apart from
-        a genuine collaborative-filtering match."""
+        """Scores every item by the dot product between a pseudo-user vector
+        (the mean of the seed tracks' own learned item factors -- same
+        centroid trick FaissEmbeddingModel uses for audio/collaborative
+        embeddings) and every item's factor, computed directly instead of
+        through implicit's own .recommend(..., recalculate_user=True).
+        recalculate_user needs a closed-form per-model solve that ALS has but
+        BPR's SGD-trained model does not (NotImplementedError:
+        "recalculate_user is not supported with this model", confirmed
+        against the real Kaggle run) -- this path works identically for both,
+        since item_factors is a base attribute of every implicit matrix-
+        factorization model (ALS and BPR alike)."""
         seed_cols = [self.item_to_idx[t] for t in seed_tracks if t in self.item_to_idx]
         if not seed_cols:
             return _backfill_scored(set(seed_tracks), self.popularity, k)
 
-        row = sp.csr_matrix(
-            (np.ones(len(seed_cols), dtype=np.float32), (np.zeros(len(seed_cols), dtype=int), seed_cols)),
-            shape=(1, len(self.idx_to_item)),
-        )
-        ids, scores = self.model.recommend(
-            0, row, N=k, filter_already_liked_items=True, recalculate_user=True
-        )
-        ranked = [(self.idx_to_item[i], float(s)) for i, s in zip(ids, scores)]
+        item_factors = self.model.item_factors
+        query = item_factors[seed_cols].mean(axis=0)
+        scores = item_factors @ query
+
+        exclude = set(seed_cols)
+        n_fetch = min(len(scores), k + len(exclude) + 10)
+        top_idx = np.argpartition(-scores, n_fetch - 1)[:n_fetch]
+        top_idx = top_idx[np.argsort(-scores[top_idx])]
+
+        ranked = [(self.idx_to_item[i], float(scores[i])) for i in top_idx if i not in exclude]
         return _backfill_scored_append(ranked, set(seed_tracks), self.popularity, k)
 
 
