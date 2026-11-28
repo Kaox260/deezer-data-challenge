@@ -153,34 +153,55 @@ class FaissEmbeddingModel:
         batch_size: int = 50_000,
     ):
         import faiss
+        import pyarrow as pa
+        import pyarrow.compute as pc
         import pyarrow.parquet as pq
 
         self.popularity.fit(tracks_df_for_popularity)
         self._parquet_glob = parquet_glob
         self._emb_col = emb_col
         self._scale_col = scale_col
+        dim = self.dim
 
         files = sorted(glob_mod.glob(parquet_glob))
         if not files:
             raise FileNotFoundError(f"No files matched: {parquet_glob}")
 
         def _iter_normalized_batches():
+            # Vectorized over pyarrow/numpy, not a per-row to_pylist() loop:
+            # to_pylist() on a list<int8> column materializes every element as
+            # a full Python int (huge overhead at 1024-dim x tens of thousands
+            # of rows per batch) and was the actual cause of Colab OOM-killing
+            # the kernel here, on top of being ~8x slower.
             for f in files:
                 pf = pq.ParquetFile(f)
                 for batch in pf.iter_batches(batch_size=batch_size, columns=[id_col, emb_col, scale_col]):
-                    batch_ids, batch_vecs = [], []
-                    for rec in batch.to_pylist():
-                        codes, scale = rec[emb_col], rec[scale_col]
-                        if not codes or not scale:
-                            continue
-                        vec = dequantize(codes, scale)
-                        norm = np.linalg.norm(vec)
-                        if norm == 0:
-                            continue
-                        batch_ids.append(rec[id_col])
-                        batch_vecs.append(vec / norm)
-                    if batch_vecs:
-                        yield batch_ids, np.vstack(batch_vecs).astype(np.float32)
+                    emb_arr = batch.column(emb_col)
+                    scale_arr = batch.column(scale_col)
+                    id_arr = batch.column(id_col)
+
+                    valid_mask = pc.and_(
+                        pc.fill_null(pc.equal(pc.list_value_length(emb_arr), dim), False),
+                        pc.and_(pc.is_valid(scale_arr), pc.fill_null(pc.not_equal(scale_arr, 0), False)),
+                    )
+                    valid_idx = np.flatnonzero(np.asarray(valid_mask))
+                    if len(valid_idx) == 0:
+                        continue
+                    valid_idx_arr = pa.array(valid_idx)
+
+                    scale_valid = np.asarray(scale_arr.take(valid_idx_arr), dtype=np.float32)
+                    ids_valid = id_arr.take(valid_idx_arr).to_pylist()
+                    codes_np = np.asarray(emb_arr.take(valid_idx_arr).flatten(), dtype=np.int8).reshape(
+                        len(valid_idx), dim
+                    )
+
+                    vecs = codes_np.astype(np.float32) * scale_valid[:, None]
+                    norms = np.linalg.norm(vecs, axis=1)
+                    nonzero = norms > 0
+                    batch_vecs = (vecs[nonzero] / norms[nonzero, None]).astype(np.float32)
+                    batch_ids = [ids_valid[i] for i in np.flatnonzero(nonzero)]
+                    if len(batch_ids):
+                        yield batch_ids, batch_vecs
 
         # Pass 1: collect a training sample for the IVF/PQ codebooks.
         train_vectors: list[np.ndarray] = []
