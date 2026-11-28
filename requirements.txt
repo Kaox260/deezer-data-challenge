@@ -4,3 +4,6 @@ pyarrow
 duckdb
 requests
 scikit-learn
+implicit
+faiss-cpu
+scipy

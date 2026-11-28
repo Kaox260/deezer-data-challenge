@@ -1,31 +1,55 @@
 """Shared retrieval building blocks, imported by both the Kaggle and Colab
 notebooks so they score candidates the same tested way instead of duplicating
 logic. Every model exposes .recommend(seed_tracks, title, k) -> list[track_id].
+
+Scale note: the real dataset is ~1M train playlists x ~8.25M distinct tracks
+(avg 67 tracks/playlist). A naive nested-loop co-occurrence count or a dense
+embedding matrix over the full catalog do not fit in time/memory, so:
+  - Model A uses implicit's ALS (sparse matrix factorization -- scales to
+    millions of items via low-rank factors, CPU-friendly).
+  - Model B uses a FAISS IVF-PQ index (compressed, scales to millions of
+    vectors in a few hundred MB instead of tens of GB).
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+import glob as glob_mod
 
+import duckdb
+import faiss
 import numpy as np
+import scipy.sparse as sp
+from implicit.als import AlternatingLeastSquares
 
-from src.data import PLAYLIST_ID_COL, TRACKS_COL
+from src.data import POPULARITY_COL, SONG_ID_COL, TRACKS_COL, dequantize, fetch_embeddings_for_ids
 
 
 class PopularityModel:
     """Fallback used by every other model to backfill to k candidates, and the
-    whole strategy for title-only playlists where there's no seed signal."""
+    whole strategy for title-only playlists where there's no seed signal.
+
+    popularity_rank is ASCENDING-bad: higher value = more popular (confirmed
+    against real playlist-appearance frequency, not assumed from the name)."""
 
     def __init__(self) -> None:
         self.ranked: list[str] = []
 
-    def fit(self, tracks_df, id_col: str = "song_id", popularity_col: str = "popularity_rank"):
-        ordered = tracks_df.sort_values(popularity_col, ascending=True)
+    def fit(self, tracks_df, id_col: str = SONG_ID_COL, popularity_col: str = POPULARITY_COL):
+        ordered = tracks_df.sort_values(popularity_col, ascending=False)
         self.ranked = ordered[id_col].tolist()
         return self
 
     def recommend(self, seed_tracks: list[str], title: str | None = None, k: int = 50) -> list[str]:
+        # Break out as soon as we have k -- a full list comprehension over
+        # self.ranked (up to ~8.3M tracks) before slicing would scan the
+        # entire catalog on every call instead of stopping early.
         exclude = set(seed_tracks)
-        return [t for t in self.ranked if t not in exclude][:k]
+        recs = []
+        for track_id in self.ranked:
+            if track_id not in exclude:
+                recs.append(track_id)
+                if len(recs) >= k:
+                    break
+        return recs
 
 
 def _backfill(recs: list[str], exclude: set[str], popularity: PopularityModel, k: int) -> list[str]:
@@ -41,70 +65,167 @@ def _backfill(recs: list[str], exclude: set[str], popularity: PopularityModel, k
     return recs[:k]
 
 
-class CoOccurrenceModel:
-    """Item-item co-occurrence from train playlists. Cheap, CPU-only — meant for
-    the Kaggle notebook."""
+class ALSModel:
+    """Collaborative-filtering retrieval via implicit's ALS. Meant for the
+    Kaggle notebook: CPU-friendly, scales to the full ~8.3M-item catalog
+    through low-rank factors instead of a dense/nested-loop co-occurrence."""
 
-    def __init__(self) -> None:
-        self.co: dict[str, Counter] = defaultdict(Counter)
+    def __init__(self, factors: int = 64, iterations: int = 15, regularization: float = 0.01) -> None:
+        self.model = AlternatingLeastSquares(
+            factors=factors, iterations=iterations, regularization=regularization
+        )
+        self.item_to_idx: dict[str, int] = {}
+        self.idx_to_item: list[str] = []
         self.popularity = PopularityModel()
 
     def fit(self, playlists_df, tracks_df):
         self.popularity.fit(tracks_df)
-        for tracks in playlists_df[TRACKS_COL]:
-            if not tracks:
-                continue
-            for i, a in enumerate(tracks):
-                for b in tracks[i + 1 :]:
-                    self.co[a][b] += 1
-                    self.co[b][a] += 1
+
+        item_to_idx: dict[str, int] = {}
+        idx_to_item: list[str] = []
+        rows: list[int] = []
+        cols: list[int] = []
+        for playlist_row, tracks in enumerate(playlists_df[TRACKS_COL]):
+            for track_id in tracks:
+                col = item_to_idx.get(track_id)
+                if col is None:
+                    col = len(idx_to_item)
+                    item_to_idx[track_id] = col
+                    idx_to_item.append(track_id)
+                rows.append(playlist_row)
+                cols.append(col)
+
+        self.item_to_idx = item_to_idx
+        self.idx_to_item = idx_to_item
+        data = np.ones(len(rows), dtype=np.float32)
+        user_items = sp.csr_matrix((data, (rows, cols)), shape=(len(playlists_df), len(idx_to_item)))
+        self.model.fit(user_items)
         return self
 
     def recommend(self, seed_tracks: list[str], title: str | None = None, k: int = 50) -> list[str]:
-        if not seed_tracks:
+        seed_cols = [self.item_to_idx[t] for t in seed_tracks if t in self.item_to_idx]
+        if not seed_cols:
             return self.popularity.recommend(seed_tracks, title, k)
 
-        scores: Counter = Counter()
-        for seed in seed_tracks:
-            scores.update(self.co.get(seed, {}))
-        for seed in seed_tracks:
-            scores.pop(seed, None)
-
-        ranked = [track_id for track_id, _ in scores.most_common()]
+        row = sp.csr_matrix(
+            (np.ones(len(seed_cols), dtype=np.float32), (np.zeros(len(seed_cols), dtype=int), seed_cols)),
+            shape=(1, len(self.idx_to_item)),
+        )
+        ids, _scores = self.model.recommend(
+            0, row, N=k, filter_already_liked_items=True, recalculate_user=True
+        )
+        ranked = [self.idx_to_item[i] for i in ids]
         return _backfill(ranked, set(seed_tracks), self.popularity, k)
 
 
-class EmbeddingKNNModel:
-    """Cosine similarity to the seed-track centroid in embedding space. Meant for
-    the Colab notebook (GPU-friendly matmul over all tracks)."""
+class FaissEmbeddingModel:
+    """Cosine-similarity retrieval over a single embedding source (audio OR
+    collaborative -- pick one, see fit_from_parquet), indexed with FAISS
+    IVF-PQ so the full ~8.3M-track catalog fits in a few hundred MB instead of
+    tens of GB dense. Meant for the Colab notebook."""
 
-    def __init__(self) -> None:
+    def __init__(self, dim: int, nlist: int = 2048, m: int = 64, nbits: int = 8) -> None:
+        self.dim = dim
+        self.nlist = nlist
+        self.m = m
+        self.nbits = nbits
         self.ids: list[str] = []
-        self.matrix: np.ndarray = np.zeros((0, 0), dtype=np.float32)
-        self.norms: np.ndarray = np.zeros(0, dtype=np.float32)
-        self.index: dict[str, int] = {}
+        self.index: faiss.Index | None = None
         self.popularity = PopularityModel()
+        self._parquet_glob: str | None = None
+        self._emb_col: str | None = None
+        self._scale_col: str | None = None
+        self._seed_vector_cache: dict[str, np.ndarray] = {}
 
-    def fit(self, tracks_df, ids: list[str], matrix: np.ndarray):
-        self.popularity.fit(tracks_df)
+    def fit_from_parquet(
+        self,
+        parquet_glob: str,
+        emb_col: str,
+        scale_col: str,
+        tracks_df_for_popularity,
+        id_col: str = SONG_ID_COL,
+        train_sample_size: int = 200_000,
+        batch_size: int = 50_000,
+    ):
+        import pyarrow.parquet as pq
+
+        self.popularity.fit(tracks_df_for_popularity)
+        self._parquet_glob = parquet_glob
+        self._emb_col = emb_col
+        self._scale_col = scale_col
+
+        files = sorted(glob_mod.glob(parquet_glob))
+        if not files:
+            raise FileNotFoundError(f"No files matched: {parquet_glob}")
+
+        def _iter_normalized_batches():
+            for f in files:
+                pf = pq.ParquetFile(f)
+                for batch in pf.iter_batches(batch_size=batch_size, columns=[id_col, emb_col, scale_col]):
+                    batch_ids, batch_vecs = [], []
+                    for rec in batch.to_pylist():
+                        codes, scale = rec[emb_col], rec[scale_col]
+                        if not codes or not scale:
+                            continue
+                        vec = dequantize(codes, scale)
+                        norm = np.linalg.norm(vec)
+                        if norm == 0:
+                            continue
+                        batch_ids.append(rec[id_col])
+                        batch_vecs.append(vec / norm)
+                    if batch_vecs:
+                        yield batch_ids, np.vstack(batch_vecs).astype(np.float32)
+
+        # Pass 1: collect a training sample for the IVF/PQ codebooks.
+        train_vectors: list[np.ndarray] = []
+        train_count = 0
+        for _batch_ids, batch_mat in _iter_normalized_batches():
+            train_vectors.append(batch_mat)
+            train_count += len(batch_mat)
+            if train_count >= train_sample_size:
+                break
+        train_matrix = np.vstack(train_vectors)[:train_sample_size]
+
+        quantizer = faiss.IndexFlatIP(self.dim)
+        index = faiss.IndexIVFPQ(quantizer, self.dim, self.nlist, self.m, self.nbits, faiss.METRIC_INNER_PRODUCT)
+        index.train(train_matrix)
+
+        # Pass 2: add every track to the trained index.
+        ids: list[str] = []
+        for batch_ids, batch_mat in _iter_normalized_batches():
+            index.add(batch_mat)
+            ids.extend(batch_ids)
+
+        self.index = index
         self.ids = ids
-        self.matrix = matrix
-        self.index = {track_id: i for i, track_id in enumerate(ids)}
-        norms = np.linalg.norm(matrix, axis=1)
-        norms[norms == 0] = 1.0
-        self.norms = norms
         return self
 
+    def prefetch_seed_vectors(self, seed_track_ids: list[str]) -> None:
+        """Batch-fetches embeddings for a known set of seed tracks (e.g. every
+        distinct track appearing as a seed across the test set) in one query,
+        instead of one duckdb round-trip per recommend() call."""
+        missing = [t for t in set(seed_track_ids) if t not in self._seed_vector_cache]
+        if not missing:
+            return
+        fetched = fetch_embeddings_for_ids(self._parquet_glob, missing, self._emb_col, self._scale_col)
+        self._seed_vector_cache.update(fetched)
+
     def recommend(self, seed_tracks: list[str], title: str | None = None, k: int = 50) -> list[str]:
-        seed_rows = [self.index[t] for t in seed_tracks if t in self.index]
-        if not seed_rows:
+        missing = [t for t in seed_tracks if t not in self._seed_vector_cache]
+        if missing:
+            self.prefetch_seed_vectors(missing)
+
+        vectors = [self._seed_vector_cache[t] for t in seed_tracks if t in self._seed_vector_cache]
+        if not vectors:
             return self.popularity.recommend(seed_tracks, title, k)
 
-        centroid = self.matrix[seed_rows].mean(axis=0)
-        centroid_norm = np.linalg.norm(centroid) or 1.0
-        sims = (self.matrix @ centroid) / (self.norms * centroid_norm)
+        centroid = np.mean(vectors, axis=0).astype(np.float32)
+        norm = np.linalg.norm(centroid)
+        if norm > 0:
+            centroid = centroid / norm
 
-        order = np.argsort(-sims)
         exclude = set(seed_tracks)
-        ranked = [self.ids[i] for i in order if self.ids[i] not in exclude]
+        # Over-fetch since some neighbors will be seed tracks themselves.
+        _distances, neighbor_idx = self.index.search(centroid.reshape(1, -1), k + len(exclude) + 10)
+        ranked = [self.ids[i] for i in neighbor_idx[0] if i != -1 and self.ids[i] not in exclude]
         return _backfill(ranked, exclude, self.popularity, k)

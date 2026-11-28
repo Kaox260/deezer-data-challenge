@@ -1,18 +1,26 @@
 """Parquet loaders + embedding dequantization for the Deezer playlist challenge.
 
-Column names below match the challenge page as documented. If the real files use
-different names once downloaded, adjust the constants here only — everything else
-in src/ reads through these functions.
+Column names/paths below were confirmed against the real downloaded dataset
+(data/), not just the challenge page text -- notably:
+  - the playlist title column is `title`, not `playlist_title`
+  - popularity_rank is ASCENDING-bad / DESCENDING-good: higher value = more
+    popular (confirmed by correlating rank against real playlist-appearance
+    frequency). See src/candidates.py::PopularityModel.
+  - train/test each have a separate "-controls-v1.parquet" file (provenance
+    control playlists, scoring-optional) alongside the main partitions --
+    excluded from the default loaders below, available via the *_controls
+    functions if ever needed.
 """
 from __future__ import annotations
 
 import glob
 
+import duckdb
 import numpy as np
 import pandas as pd
 
 PLAYLIST_ID_COL = "playlist_id"
-TITLE_COL = "playlist_title"
+TITLE_COL = "title"
 TRACKS_COL = "tracks"
 
 SONG_ID_COL = "song_id"
@@ -33,19 +41,27 @@ def _read_glob(pattern: str) -> pd.DataFrame:
 
 
 def load_playlists_train(data_dir: str = "data") -> pd.DataFrame:
-    return _read_glob(f"{data_dir}/playlists/train/playlists_train-*.parquet")
+    return _read_glob(f"{data_dir}/playlists/train/playlists_train-part-*.parquet")
+
+
+def load_playlists_train_controls(data_dir: str = "data") -> pd.DataFrame:
+    return _read_glob(f"{data_dir}/playlists/train/playlists_train-controls-v1.parquet")
 
 
 def load_playlists_test(data_dir: str = "data") -> pd.DataFrame:
-    return _read_glob(f"{data_dir}/playlists/test-input/playlists_test_input-*.parquet")
+    return _read_glob(f"{data_dir}/playlists/test-input/playlists_test_input-000000000000.parquet")
+
+
+def load_playlists_test_controls(data_dir: str = "data") -> pd.DataFrame:
+    return _read_glob(f"{data_dir}/playlists/test-input/playlists_test_input-controls-v1.parquet")
 
 
 def load_tracks_metadata(data_dir: str = "data") -> pd.DataFrame:
-    return _read_glob(f"{data_dir}/tracks/tracks_metadata-*.parquet")
+    return _read_glob(f"{data_dir}/tracks/tracks_metadata-part-*.parquet")
 
 
 def load_audio_embeddings(data_dir: str = "data") -> pd.DataFrame:
-    return _read_glob(f"{data_dir}/embeddings-audio/tracks_audio_embeddings-*.parquet")
+    return _read_glob(f"{data_dir}/embeddings-audio/tracks_audio_embeddings-part-*.parquet")
 
 
 def dequantize(codes, scale) -> np.ndarray:
@@ -58,8 +74,10 @@ def dequantize(codes, scale) -> np.ndarray:
 def embedding_matrix(
     df: pd.DataFrame, emb_col: str, scale_col: str, id_col: str = SONG_ID_COL
 ) -> tuple[list[str], np.ndarray]:
-    """Dequantizes every row's embedding, dropping rows with a null/empty vector.
-    Returns (song_ids_in_order, matrix[n_tracks, dim])."""
+    """Dequantizes every row's embedding, dropping rows with a null/empty
+    vector. Only use on a SMALL subset (e.g. a validation sample) -- the full
+    catalog (8M+ tracks) does not fit densely in memory; see
+    src/candidates.py::FaissEmbeddingModel for the full-catalog path."""
     ids: list[str] = []
     vectors: list[np.ndarray] = []
     for song_id, codes, scale in zip(df[id_col], df[emb_col], df[scale_col]):
@@ -69,6 +87,41 @@ def embedding_matrix(
         ids.append(song_id)
         vectors.append(vec)
     return ids, np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
+
+
+def fetch_embeddings_for_ids(
+    parquet_glob: str,
+    ids: list[str],
+    emb_col: str,
+    scale_col: str,
+    id_col: str = SONG_ID_COL,
+) -> dict[str, np.ndarray]:
+    """Looks up (dequantized, L2-normalized) embeddings for a small/targeted
+    set of ids straight out of the parquet files via a predicate-pushdown
+    filter, without ever loading the full multi-million-row table. Used to
+    build query vectors for seed tracks (validation harness, Ollama judge
+    prompts) against a FaissEmbeddingModel built on the full catalog."""
+    if not ids:
+        return {}
+    con = duckdb.connect()
+    rows = con.sql(
+        f"""
+        SELECT {id_col}, {emb_col}, {scale_col}
+        FROM read_parquet('{parquet_glob}')
+        WHERE {id_col} IN ({", ".join("?" for _ in ids)})
+        """,
+        params=list(ids),
+    ).fetchall()
+    out: dict[str, np.ndarray] = {}
+    for song_id, codes, scale in rows:
+        vec = dequantize(codes, scale)
+        if vec.size == 0:
+            continue
+        norm = np.linalg.norm(vec)
+        if norm > 0:
+            vec = vec / norm
+        out[song_id] = vec
+    return out
 
 
 def playlists_to_tuples(
