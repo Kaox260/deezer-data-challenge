@@ -13,6 +13,7 @@ embedding matrix over the full catalog do not fit in time/memory, so:
 from __future__ import annotations
 
 import glob as glob_mod
+import json
 
 import duckdb
 import numpy as np
@@ -225,6 +226,44 @@ class FaissEmbeddingModel:
 
         self.index = index
         self.ids = ids
+        return self
+
+    def save(self, index_path: str, ids_path: str) -> None:
+        """Persists the built index to disk so a crashed/restarted kernel can
+        reload it (near-instant) instead of re-running the minutes-long
+        streaming build over the full catalog -- see `load`."""
+        import faiss
+
+        faiss.write_index(self.index, index_path)
+        with open(ids_path, "w") as f:
+            json.dump(self.ids, f)
+
+    @classmethod
+    def load(
+        cls,
+        index_path: str,
+        ids_path: str,
+        dim: int,
+        parquet_glob: str,
+        emb_col: str,
+        scale_col: str,
+        tracks_df_for_popularity,
+        id_col: str = SONG_ID_COL,
+        **kwargs,
+    ) -> "FaissEmbeddingModel":
+        """Reconstructs a model saved by `save` -- same post-fit state as
+        fit_from_parquet (index, ids, popularity, seed-vector lookup config),
+        without re-reading a single row of the embeddings parquet files."""
+        import faiss
+
+        self = cls(dim=dim, **kwargs)
+        self.index = faiss.read_index(index_path)
+        with open(ids_path) as f:
+            self.ids = json.load(f)
+        self.popularity.fit(tracks_df_for_popularity, id_col=id_col)
+        self._parquet_glob = parquet_glob
+        self._emb_col = emb_col
+        self._scale_col = scale_col
         return self
 
     def prefetch_seed_vectors(self, seed_track_ids: list[str]) -> None:
