@@ -33,11 +33,11 @@ AUDIO_EMB_COL = "audio_embedding"
 AUDIO_SCALE_COL = "audio_embedding_scale"
 
 
-def _read_glob(pattern: str) -> pd.DataFrame:
+def _read_glob(pattern: str, columns: list[str] | None = None) -> pd.DataFrame:
     files = sorted(glob.glob(pattern))
     if not files:
         raise FileNotFoundError(f"No files matched: {pattern}")
-    return pd.concat((pd.read_parquet(f) for f in files), ignore_index=True)
+    return pd.concat((pd.read_parquet(f, columns=columns) for f in files), ignore_index=True)
 
 
 def load_playlists_train(data_dir: str = "data") -> pd.DataFrame:
@@ -56,8 +56,13 @@ def load_playlists_test_controls(data_dir: str = "data") -> pd.DataFrame:
     return _read_glob(f"{data_dir}/playlists/test-input/playlists_test_input-controls-v1.parquet")
 
 
-def load_tracks_metadata(data_dir: str = "data") -> pd.DataFrame:
-    return _read_glob(f"{data_dir}/tracks/tracks_metadata-part-*.parquet")
+def load_tracks_metadata(data_dir: str = "data", columns: list[str] | None = None) -> pd.DataFrame:
+    # columns=None (default) loads every column, including the two heaviest --
+    # collaborative_embedding and lyrics_extract -- at ~355MB/1.4M rows combined
+    # (measured on the real dataset). Callers that only need e.g. popularity
+    # ranking should pass columns=[SONG_ID_COL, POPULARITY_COL] to skip that
+    # parquet column-pushdown entirely instead of loading then dropping it.
+    return _read_glob(f"{data_dir}/tracks/tracks_metadata-part-*.parquet", columns=columns)
 
 
 def load_audio_embeddings(data_dir: str = "data") -> pd.DataFrame:
