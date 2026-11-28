@@ -15,12 +15,15 @@ from __future__ import annotations
 import glob as glob_mod
 
 import duckdb
-import faiss
 import numpy as np
 import scipy.sparse as sp
-from implicit.als import AlternatingLeastSquares
 
 from src.data import POPULARITY_COL, SONG_ID_COL, TRACKS_COL, dequantize, fetch_embeddings_for_ids
+
+# implicit and faiss are imported lazily inside ALSModel/FaissEmbeddingModel:
+# the Kaggle notebook only installs implicit, the Colab notebook only installs
+# faiss, and this module is imported by both -- a top-level import of either
+# would break the other notebook even when it never uses that class.
 
 
 class PopularityModel:
@@ -71,6 +74,8 @@ class ALSModel:
     through low-rank factors instead of a dense/nested-loop co-occurrence."""
 
     def __init__(self, factors: int = 64, iterations: int = 15, regularization: float = 0.01) -> None:
+        from implicit.als import AlternatingLeastSquares
+
         self.model = AlternatingLeastSquares(
             factors=factors, iterations=iterations, regularization=regularization
         )
@@ -147,6 +152,7 @@ class FaissEmbeddingModel:
         train_sample_size: int = 200_000,
         batch_size: int = 50_000,
     ):
+        import faiss
         import pyarrow.parquet as pq
 
         self.popularity.fit(tracks_df_for_popularity)
