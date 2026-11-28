@@ -69,17 +69,45 @@ def _backfill(recs: list[str], exclude: set[str], popularity: PopularityModel, k
     return recs[:k]
 
 
-class ALSModel:
-    """Collaborative-filtering retrieval via implicit's ALS. Meant for the
-    Kaggle notebook: CPU-friendly, scales to the full ~8.3M-item catalog
-    through low-rank factors instead of a dense/nested-loop co-occurrence."""
+def _backfill_scored_append(
+    ranked: list[tuple[str, float]], exclude: set[str], popularity: PopularityModel, k: int
+) -> list[tuple[str, float]]:
+    """Scored variant of _backfill: pads a (track_id, score) list with
+    popularity tracks below every real score in `ranked`, so a reranker
+    feature built from this score can still distinguish a genuine model match
+    from a popularity-only backfill."""
+    if len(ranked) >= k:
+        return ranked[:k]
+    floor = (min(s for _t, s in ranked) - 1.0) if ranked else 0.0
+    seen = {t for t, _s in ranked} | exclude
+    out = list(ranked)
+    for track_id in popularity.ranked:
+        if track_id not in seen:
+            out.append((track_id, floor))
+            seen.add(track_id)
+            if len(out) >= k:
+                break
+    return out[:k]
 
-    def __init__(self, factors: int = 64, iterations: int = 15, regularization: float = 0.01) -> None:
-        from implicit.als import AlternatingLeastSquares
 
-        self.model = AlternatingLeastSquares(
-            factors=factors, iterations=iterations, regularization=regularization
-        )
+def _backfill_scored(exclude: set[str], popularity: PopularityModel, k: int) -> list[tuple[str, float]]:
+    """Pure popularity fallback (no model signal at all), scored by negative
+    rank so order is preserved and the score still orders consistently with
+    the scored lists above (higher = better)."""
+    recs = popularity.recommend(list(exclude), None, k)
+    return [(track_id, -float(i)) for i, track_id in enumerate(recs)]
+
+
+class _ImplicitMFModel:
+    """Shared fit/recommend logic for implicit's matrix-factorization
+    algorithms (ALS, BPR): both subclass MatrixFactorizationBase and expose
+    the same .fit(user_items) / .recommend(...) -> (ids, scores) interface,
+    so only the algorithm object itself (self.model, set by the subclass
+    __init__) differs between ALSModel and BPRModel."""
+
+    model: object
+
+    def __init__(self) -> None:
         self.item_to_idx: dict[str, int] = {}
         self.idx_to_item: list[str] = []
         self.popularity = PopularityModel()
@@ -109,19 +137,66 @@ class ALSModel:
         return self
 
     def recommend(self, seed_tracks: list[str], title: str | None = None, k: int = 50) -> list[str]:
+        return [track_id for track_id, _score in self.recommend_scored(seed_tracks, title, k)]
+
+    def recommend_scored(
+        self, seed_tracks: list[str], title: str | None = None, k: int = 50
+    ) -> list[tuple[str, float]]:
+        """Same ranking as recommend(), paired with the model's own relevance
+        score per track -- used as a reranker feature (src/reranker.py) on top
+        of the plain rank. Backfilled (popularity) tracks get a sentinel score
+        below every real score, so the reranker can still tell them apart from
+        a genuine collaborative-filtering match."""
         seed_cols = [self.item_to_idx[t] for t in seed_tracks if t in self.item_to_idx]
         if not seed_cols:
-            return self.popularity.recommend(seed_tracks, title, k)
+            return _backfill_scored(set(seed_tracks), self.popularity, k)
 
         row = sp.csr_matrix(
             (np.ones(len(seed_cols), dtype=np.float32), (np.zeros(len(seed_cols), dtype=int), seed_cols)),
             shape=(1, len(self.idx_to_item)),
         )
-        ids, _scores = self.model.recommend(
+        ids, scores = self.model.recommend(
             0, row, N=k, filter_already_liked_items=True, recalculate_user=True
         )
-        ranked = [self.idx_to_item[i] for i in ids]
-        return _backfill(ranked, set(seed_tracks), self.popularity, k)
+        ranked = [(self.idx_to_item[i], float(s)) for i, s in zip(ids, scores)]
+        return _backfill_scored_append(ranked, set(seed_tracks), self.popularity, k)
+
+
+class ALSModel(_ImplicitMFModel):
+    """Collaborative-filtering retrieval via implicit's ALS: minimizes a
+    regularized squared reconstruction error over the user-item matrix
+    (Koren, Bell & Volinsky, 2009). CPU-friendly, scales to the full
+    ~8.3M-item catalog through low-rank factors instead of a dense/
+    nested-loop co-occurrence."""
+
+    def __init__(self, factors: int = 64, iterations: int = 15, regularization: float = 0.01) -> None:
+        from implicit.als import AlternatingLeastSquares
+
+        super().__init__()
+        self.model = AlternatingLeastSquares(
+            factors=factors, iterations=iterations, regularization=regularization
+        )
+
+
+class BPRModel(_ImplicitMFModel):
+    """Collaborative-filtering retrieval via Bayesian Personalized Ranking
+    (Rendle et al., 2009): optimizes a pairwise ranking loss directly
+    (observed-item score > sampled-unobserved-item score) instead of ALS's
+    pointwise reconstruction error. Matters here because the competition
+    metric (NDCG@50/Recall@50) is itself rank-based, not rating-based -- BPR
+    targets the same objective shape as the thing we're scored on, where ALS
+    only approximates it as a side effect of reconstructing the matrix. Same
+    CPU-friendly low-rank factors as ALS, same implicit-feedback input."""
+
+    def __init__(self, factors: int = 64, iterations: int = 100, learning_rate: float = 0.01,
+                 regularization: float = 0.01) -> None:
+        from implicit.bpr import BayesianPersonalizedRanking
+
+        super().__init__()
+        self.model = BayesianPersonalizedRanking(
+            factors=factors, iterations=iterations, learning_rate=learning_rate,
+            regularization=regularization,
+        )
 
 
 class FaissEmbeddingModel:
@@ -153,6 +228,8 @@ class FaissEmbeddingModel:
         train_sample_size: int = 200_000,
         batch_size: int = 50_000,
     ):
+        import time
+
         import faiss
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -167,6 +244,7 @@ class FaissEmbeddingModel:
         files = sorted(glob_mod.glob(parquet_glob))
         if not files:
             raise FileNotFoundError(f"No files matched: {parquet_glob}")
+        print(f"  found {len(files)} parquet file(s) matching {parquet_glob}")
 
         def _iter_normalized_batches():
             # Vectorized over pyarrow/numpy, not a per-row to_pylist() loop:
@@ -205,24 +283,39 @@ class FaissEmbeddingModel:
                         yield batch_ids, batch_vecs
 
         # Pass 1: collect a training sample for the IVF/PQ codebooks.
+        t0 = time.time()
         train_vectors: list[np.ndarray] = []
         train_count = 0
         for _batch_ids, batch_mat in _iter_normalized_batches():
             train_vectors.append(batch_mat)
             train_count += len(batch_mat)
+            print(f"  [1/2] train sample: {train_count}/{train_sample_size} vectors ({time.time() - t0:.0f}s)")
             if train_count >= train_sample_size:
                 break
         train_matrix = np.vstack(train_vectors)[:train_sample_size]
 
+        # verbose=True makes FAISS print its own k-means progress for the IVF
+        # coarse quantizer -- training nlist clusters on CPU (no GPU) is the
+        # single slowest step here and silent by default, which is what makes
+        # a merely-slow run (can be 10-30+ min for nlist=4096 on a shared free
+        # Colab CPU) indistinguishable from an actually-hung one.
+        print(f"  [1/2] training IVFPQ (nlist={self.nlist}, m={self.m}) on {len(train_matrix)} vectors ...")
+        t0 = time.time()
         quantizer = faiss.IndexFlatIP(self.dim)
         index = faiss.IndexIVFPQ(quantizer, self.dim, self.nlist, self.m, self.nbits, faiss.METRIC_INNER_PRODUCT)
+        index.verbose = True
+        quantizer.verbose = True
         index.train(train_matrix)
+        print(f"  [1/2] trained in {time.time() - t0:.0f}s")
 
         # Pass 2: add every track to the trained index.
+        print("  [2/2] adding every track to the index ...")
+        t0 = time.time()
         ids: list[str] = []
         for batch_ids, batch_mat in _iter_normalized_batches():
             index.add(batch_mat)
             ids.extend(batch_ids)
+            print(f"  [2/2] indexed {len(ids)} tracks ({time.time() - t0:.0f}s)")
 
         self.index = index
         self.ids = ids
@@ -277,13 +370,21 @@ class FaissEmbeddingModel:
         self._seed_vector_cache.update(fetched)
 
     def recommend(self, seed_tracks: list[str], title: str | None = None, k: int = 50) -> list[str]:
+        return [track_id for track_id, _score in self.recommend_scored(seed_tracks, title, k)]
+
+    def recommend_scored(
+        self, seed_tracks: list[str], title: str | None = None, k: int = 50
+    ) -> list[tuple[str, float]]:
+        """Same ranking as recommend(), paired with the cosine similarity
+        (inner product over L2-normalized vectors) to the seed centroid --
+        used as a reranker feature (src/reranker.py)."""
         missing = [t for t in seed_tracks if t not in self._seed_vector_cache]
         if missing:
             self.prefetch_seed_vectors(missing)
 
         vectors = [self._seed_vector_cache[t] for t in seed_tracks if t in self._seed_vector_cache]
         if not vectors:
-            return self.popularity.recommend(seed_tracks, title, k)
+            return _backfill_scored(set(seed_tracks), self.popularity, k)
 
         centroid = np.mean(vectors, axis=0).astype(np.float32)
         norm = np.linalg.norm(centroid)
@@ -292,6 +393,10 @@ class FaissEmbeddingModel:
 
         exclude = set(seed_tracks)
         # Over-fetch since some neighbors will be seed tracks themselves.
-        _distances, neighbor_idx = self.index.search(centroid.reshape(1, -1), k + len(exclude) + 10)
-        ranked = [self.ids[i] for i in neighbor_idx[0] if i != -1 and self.ids[i] not in exclude]
-        return _backfill(ranked, exclude, self.popularity, k)
+        distances, neighbor_idx = self.index.search(centroid.reshape(1, -1), k + len(exclude) + 10)
+        ranked = [
+            (self.ids[i], float(s))
+            for i, s in zip(neighbor_idx[0], distances[0])
+            if i != -1 and self.ids[i] not in exclude
+        ]
+        return _backfill_scored_append(ranked, exclude, self.popularity, k)

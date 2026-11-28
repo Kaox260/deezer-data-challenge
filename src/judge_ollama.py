@@ -10,18 +10,36 @@ import re
 import requests
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "llama3.2:latest"
+DEFAULT_MODEL = "qwen2.5-coder:3b"
 NEUTRAL_SCORE = 5.0
 
-PROMPT_TEMPLATE = """Tu es un expert en playlists musicales. Voici une playlist \
-dont le titre est : "{title}"
+# Prompt-engineering choices here follow Anthropic's prompt engineering
+# guide: an explicit role, the task broken into a stated rubric (so "7"
+# means the same thing across calls instead of each call inventing its own
+# scale -- the actual source of judge noise we saw before this rewrite),
+# content delimited with XML-style tags so a 3B local model doesn't conflate
+# the title with the track list, and an output format constrained down to
+# "digit only" since this score feeds judge_classifier.py as a numeric
+# feature and any stray text breaks the regex parse in _parse_score below.
+PROMPT_TEMPLATE = """Tu es un critique musical qui evalue si une liste de morceaux \
+correspond au theme d'une playlist.
 
-Voici une liste de morceaux proposes pour completer cette playlist :
+<titre_playlist>{title}</titre_playlist>
+
+<morceaux_proposes>
 {tracks}
+</morceaux_proposes>
 
-Sur une echelle de 1 a 10, a quel point ces morceaux correspondent-ils \
-thematiquement au titre de la playlist (genre, ambiance, epoque, langue) ?
-Reponds uniquement avec un nombre entier de 1 a 10, rien d'autre."""
+Evalue l'adequation thematique des morceaux proposes au titre de la playlist \
+(genre musical, ambiance, epoque, langue, contexte d'usage evoque par le titre).
+
+Bareme strict :
+- 1-3 : aucun rapport thematique perceptible avec le titre
+- 4-6 : rapport partiel ou ambigu (un seul critere correspond : genre OU ambiance OU langue)
+- 7-8 : correspondance nette sur plusieurs criteres
+- 9-10 : correspondance quasi parfaite sur tous les criteres
+
+Reponds avec UN SEUL chiffre entier de 1 a 10, sans aucun autre mot ni ponctuation."""
 
 
 def _format_tracks(tracks_meta: list[tuple[str, str]]) -> str:
@@ -51,7 +69,12 @@ def score_fit(
     try:
         resp = requests.post(
             OLLAMA_URL,
-            json={"model": model, "prompt": prompt, "stream": False},
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0},  # deterministic score: used as a judge_classifier feature
+            },
             timeout=timeout,
         )
         resp.raise_for_status()
