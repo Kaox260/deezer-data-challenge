@@ -235,6 +235,7 @@ class FaissEmbeddingModel:
         id_col: str = SONG_ID_COL,
         train_sample_size: int = 200_000,
         batch_size: int = 50_000,
+        max_vectors: int | None = None,
     ):
         import time
 
@@ -316,11 +317,19 @@ class FaissEmbeddingModel:
         index.train(train_matrix)
         print(f"  [1/2] trained in {time.time() - t0:.0f}s")
 
-        # Pass 2: add every track to the trained index.
-        print("  [2/2] adding every track to the index ...")
+        # Pass 2: add every track to the trained index (capped at max_vectors
+        # for a bounded quick-validation run -- None streams the full catalog,
+        # which is what a real submission-grade run needs).
+        print("  [2/2] adding tracks to the index"
+              + (f" (capped at {max_vectors})" if max_vectors else "") + " ...")
         t0 = time.time()
         ids: list[str] = []
         for batch_ids, batch_mat in _iter_normalized_batches():
+            if max_vectors is not None and len(ids) >= max_vectors:
+                break
+            if max_vectors is not None and len(ids) + len(batch_ids) > max_vectors:
+                keep = max_vectors - len(ids)
+                batch_ids, batch_mat = batch_ids[:keep], batch_mat[:keep]
             index.add(batch_mat)
             ids.extend(batch_ids)
             print(f"  [2/2] indexed {len(ids)} tracks ({time.time() - t0:.0f}s)")
